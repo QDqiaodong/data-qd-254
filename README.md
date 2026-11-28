@@ -2,7 +2,7 @@
 
 静态资源源站支持单个 HTTP bytes 区间，用于续传或按需读取对象片段。闭合区间、开放末尾区间和 suffix 区间都返回实际的 206 字节以及 Content-Range、Content-Length 和稳定内容 ETag。不可满足的区间返回 416 和完整长度；格式错误或多区间返回 400。If-Range 与当前 ETag 不同则忽略 Range 并返回完整表示。HEAD 返回对应状态和头，但不发响应体。
 
-只服务进程内资源，默认仅处理单区间；没有文件系统路径解析、条件删除、磁盘持久化或压缩协商。与选择编码不同，本仓输出同一表示的字节子集。Python 3.9+，仅标准库。使用回环 HTTP 测试。运行：python3 -m unittest discover -s tests -v；python3 demo.py。
+只服务进程内资源，默认仅处理单区间；没有文件系统路径解析、条件删除、压缩协商。备用镜像实例使用本地目录持久化完整副本（见下文），源站本身仍不落盘。与选择编码不同，本仓输出同一表示的字节子集。Python 3.9+，仅标准库。使用回环 HTTP 测试。运行：python3 -m unittest discover -s tests -v；python3 demo.py。
 
 ## 读窗与多区间
 
@@ -62,3 +62,39 @@ except OriginError:
 ## 并发一致性
 
 服务器使用线程模型，发布与读取共享一把锁。每个资源以不可变的 `(mime, body, etag)` 元组存放，请求在锁内取出整个元组作为版本快照后再释放锁，因此一次 GET/HEAD/Range 的状态码、ETag、Content-Length、Content-Range、Content-Type 与响应体全部来自同一个完整版本，不会跨版本拼接。两个发布者持同一旧 ETag 并发替换同一路径时，恰好一个成功，其余得到 `conflict` 且不会覆盖胜者；不同路径互不影响。发布完成后的新请求立即看到新版本；已经取得快照的在途请求可以完整返回旧版本。
+
+
+## 差量镜像与备用实例
+
+`origin_mirror.py` 让一台备用实例以“最近一次成功导入的完整副本”接替读流量。源站和备用各自持有数据，交换物（清单与载荷记录）可经任意通道转交；模块只处理内存对象与本地目录，不规定传输方式。
+
+```python
+from origin_mirror import capture, MirrorOrigin, MirrorImportError
+
+# 在源站侧：只捕获备用缺少的内容。known 可为空或来自上一次导入。
+manifest, payloads = capture(origin, known_digests=set())
+# manifest: {path: (mime, etag, digest, size)}，digest 为内容 SHA-256 小写十六进制
+# payloads: [(digest, bytes), ...]，每个清单需要且不在 known 中的摘要恰好一条
+
+# 备用实例：本地目录独占，空目录启动时服务空副本。
+backup = MirrorOrigin(("127.0.0.1", 8081), "/var/lib/mirror", range_window=65536)
+backup.serve_forever()  # 与 RangeOrigin 相同的启动/关闭方式
+
+# 收到转交的清单与载荷后导入；失败时抛 MirrorImportError。
+try:
+    backup.refresh(manifest, payloads)
+except MirrorImportError:
+    # 旧副本与 known_digests() 保持不变；补齐内容后可用同一清单重试。
+    manifest, payloads = capture(origin, backup.known_digests())
+    backup.refresh(manifest, payloads)
+```
+
+- `capture(origin, known_digests)` 在返回前按同一个源站快照生成清单与全部载荷字节；返回后再发布源站不会影响本次捕获。
+- 清单与已知摘要集合各最多 16 项，每份内容最多 1 MiB；超限或参数非法抛 `ValueError`。
+- 内容按摘要去重：同一内容的多个路径只交付一条载荷记录；内容未变但 MIME/ETag 变更时不需要重传字节，导入后仍使用清单中的新 MIME 和 ETag。
+- `refresh(manifest, payloads)` 校验清单结构、载荷是否齐全、长度与摘要；载荷必须迭代正常结束才提交。缺件、错误内容、重复载荷（同一摘要多条）或输入中断抛 `MirrorImportError`，旧副本与 `known_digests()` 不受影响，同一导入可重试；已知摘要也可在重试中再次交付。
+- 提交采用新的内容目录加一次性原子替换 `CURRENT` 标记；进程在导入途中退出时，重启只会看到旧副本或完整的新副本。`MirrorOrigin` 重新打开同一目录即载入该副本。
+- 成功导入后，新请求看到新副本；失败或未完成导入后，重启仍服务旧副本。已经选定副本的在途响应继续从旧快照生成完整的状态、头和正文。清单中缺席的路径返回 404，空清单提交后服务空副本。
+- 导入成功后保留源站的 MIME、字节和强 ETag；GET、HEAD、Range、If-Range 与 `sparse_reader` 的读窗行为与 `RangeOrigin` 相同。
+
+最小的一次捕获、转交、导入及失败重试见上文代码；`tests/test_origin_mirror.py` 覆盖跨进程差量导入、崩溃重启、坏载荷重试与在途 Range 响应。载荷记录数与重启后的 ETag 由测试输出显示。
