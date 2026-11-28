@@ -2,7 +2,53 @@
 
 静态资源源站支持单个 HTTP bytes 区间，用于续传或按需读取对象片段。闭合区间、开放末尾区间和 suffix 区间都返回实际的 206 字节以及 Content-Range、Content-Length 和稳定内容 ETag。不可满足的区间返回 416 和完整长度；格式错误或多区间返回 400。If-Range 与当前 ETag 不同则忽略 Range 并返回完整表示。HEAD 返回对应状态和头，但不发响应体。
 
-只服务进程内资源，仅处理单区间；没有文件系统路径解析、多区间、条件删除、磁盘持久化或压缩协商。与选择编码不同，本仓输出同一表示的字节子集。Python 3.9+，仅标准库。使用回环 HTTP 测试。运行：python3 -m unittest discover -s tests -v；python3 demo.py。
+只服务进程内资源，默认仅处理单区间；没有文件系统路径解析、条件删除、磁盘持久化或压缩协商。与选择编码不同，本仓输出同一表示的字节子集。Python 3.9+，仅标准库。使用回环 HTTP 测试。运行：python3 -m unittest discover -s tests -v；python3 demo.py。
+
+## 读窗与多区间
+
+`RangeOrigin(address, resources, range_window=None)` 可选地启用读窗。`range_window` 是 1 到 1 MiB（1048576）的整数，单位字节，实例生命周期内固定；省略时行为与旧版完全一致：只接受一个区间，多成员请求返回 400。
+
+启用后：
+
+- 完整 `HEAD` 成功响应额外带 `X-Range-Window: <字节数>`，让调用方在取数前得知读窗上限。完整 GET 也带该头。
+- 一个 `Range: bytes=...` 可包含 1 到 8 个逗号分隔的成员，支持闭合、开放末尾和后缀形式；成员首尾空白忽略。空成员、格式错误或超过 8 个成员返回 400。
+- 合法但无交集的成员被跳过；若没有任何可返回字节，返回普通 416（`Content-Range: bytes */<长度>`，无错误标记）。
+- 可返回区间按偏移排序并合并重叠或相邻部分。从最早到最晚返回字节的闭区间宽度（含空洞）超过读窗时，返回 416、`Content-Range: bytes */<长度>`、`X-Range-Error: window-exceeded` 和空响应体。
+- 合并后只剩一个区间时返回普通单区间 206；有多个区间时返回 `multipart/byteranges` 206，各部分按偏移升序发送，各自带 `Content-Type` 和 `Content-Range` 且载荷为声明的原始字节。顶层带 `ETag`、`Accept-Ranges` 和准确的 `Content-Length`，不带 `Content-Range`。边界不会出现在二进制载荷中。
+- HEAD 无响应体，状态、范围语义与所声明长度与 GET 对应；所有头与字节仍来自同一次请求取得的不可变快照。
+
+```python
+from range_origin import RangeOrigin
+RangeOrigin(("127.0.0.1", 8080), {"/asset": ("application/octet-stream", body)},
+            range_window=8)
+```
+
+## 稀疏读取接口
+
+`sparse_reader.read_sparse(origin, path, ranges, max_gets, budget)` 用标准库通过 HTTP/1.1 稀疏读取若干字节：
+
+- `origin` 形如 `http://host:port`；`path` 是绝对路径。
+- `ranges` 是 1 到 8 个零基闭区间 `(start, end)`，返回与输入顺序一一对应的 `bytes` 列表（重复/重叠输入各有结果）。
+- `max_gets` 是 1 到 8 的 GET 上限，`budget` 是 1 到 1 MiB 的总读窗预算（所有 GET 读窗宽度之和）。
+- 先做一次完整 HEAD 取得长度、强 ETag 和 `X-Range-Window`；HEAD 不计入 GET 数和预算。
+- 计划为若干互不重叠窗口，每个窗口两端都是所需字节，每个窗口一个 GET，实际请求的最外侧偏移与计费窗口一致，并以 HEAD 的 ETag 作 `If-Range` 校验 206。
+- 存在可行计划就一定完成；不存在时抛 `BudgetError` 且不发出任何 GET。HEAD/GET 失败、200 回退、错位、缺段、截断或连接错误抛 `OriginError`，绝不返回部分结果，也不重试来增加 GET 数。所有连接与响应都会释放，失败后的独立调用仍可正常读取。资源最大 1 MiB；越界区间或非法参数抛 `ValueError`。
+
+```python
+from sparse_reader import read_sparse, BudgetError, OriginError
+
+try:
+    parts = read_sparse("http://127.0.0.1:8080", "/asset",
+                        [(9, 10), (0, 1), (6, 7), (9, 10)],
+                        max_gets=2, budget=7)
+    # parts == [b"9A", b"01", b"67", b"9A"]
+except BudgetError:
+    ...  # 预算/GET/读窗无法覆盖所需字节；未发出 GET，可放宽参数重试
+except OriginError:
+    ...  # 源站不可达或不一致；未返回部分结果，可稍后重试
+```
+
+`BudgetError` 与 `OriginError` 都继承 `SparseReadError`；前者表示“计划不可行”（重试或放宽参数前不会读任何字节），后者表示“回源失败”（与预算无关，可独立重试）。
 
 ## 条件发布
 
