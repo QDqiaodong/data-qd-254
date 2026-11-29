@@ -98,3 +98,50 @@ except MirrorImportError:
 - 导入成功后保留源站的 MIME、字节和强 ETag；GET、HEAD、Range、If-Range 与 `sparse_reader` 的读窗行为与 `RangeOrigin` 相同。
 
 最小的一次捕获、转交、导入及失败重试见上文代码；`tests/test_origin_mirror.py` 覆盖跨进程差量导入、崩溃重启、坏载荷重试与在途 Range 响应。载荷记录数与重启后的 ETag 由测试输出显示。
+
+## 切流网关与旧源站排空
+
+`origin_gateway.OriginGateway(address, primary, candidate, checks)` 用一个稳定 HTTP 入口同时接两个独立源站 A=`primary`、B=`candidate`，两者都是 `(host, port)`。切流前所有普通 GET/HEAD 都走 A；`promote()` 串行探测 B 并**一次**把普通流量切到 B，之后（包括切流前已打开的 HTTP/1.1 长连接上的后续请求）都选 B。`checks` 为 1–4 条 `(path, etag, total, start, expected_bytes)`：`promote()` 从 B 的真实地址用 `Range` + `If-Range` 探测，每项必须返回单区间 `206` 且 ETag、`Content-Range`（含总长）、`Content-Length` 与完整字节都吻合。失败返回 `"probe-failed"` 且流量仍走 A，可重试；成功后返回 `"promoted"`，重复调用返回 `"already-promoted"` 且不再探测。
+
+```python
+import threading
+from origin_gateway import OriginGateway
+from range_origin import RangeOrigin
+
+body = b"v2-release-bytes"
+a = RangeOrigin(("127.0.0.1", 8080), {"/check": ("text/plain", body),
+                                       "/pkg": ("application/octet-stream", body)})
+b = RangeOrigin(("127.0.0.1", 8081), {"/check": ("text/plain", body),
+                                       "/pkg": ("application/octet-stream", body)})
+a_worker = threading.Thread(target=a.serve_forever); a_worker.start()
+b_worker = threading.Thread(target=b.serve_forever); b_worker.start()
+
+a_etag = a.resources["/check"][2]
+gateway = OriginGateway(
+    ("127.0.0.1", 8082), ("127.0.0.1", 8080), ("127.0.0.1", 8081),
+    [("/check", b.resources["/check"][2], len(body), 0, body)])
+gw_worker = threading.Thread(target=gateway.serve_forever); gw_worker.start()
+
+try:
+    # B 未就绪时会得到 "probe-failed"；普通请求仍从 A 完成，可稍后重试。
+    while gateway.promote() == "probe-failed":
+        print("B 未通过探测，稍后重试；流量仍在 A")
+        break
+
+    if gateway.promote() == "promoted" or gateway.old_status() in ("draining", "drained"):
+        # 切流后旧源站开始排空；等 old_status() == "drained" 再关 A。
+        while gateway.old_status() == "draining":
+            pass  # 生产环境应带退避/日志，避免忙等
+        print("A 已排空，可以安全关停旧源站")
+finally:
+    gateway.shutdown(); gw_worker.join()
+    b.shutdown(); b_worker.join()
+    a.shutdown(); a_worker.join()
+    gateway.server_close(); a.server_close(); b.server_close()
+```
+
+排空语义：从网关选定 A 起，到该上游交换结束、连接释放为止都算 A 在途。切流前 `old_status()` 为 `"active"`；切流后有 A 在途返回 `"draining"`，无在途返回 `"drained"`。看到 `"drained"` 即可关停 A。
+
+透明续接只针对一种中断：分配给 A 的 GET 已收到合法的单区间 `206`，带强 ETag、`Content-Range: bytes L-R/N`，声明长度 `R-L+1`，A 实际只交付前 `k` 个字节（`0 < k < R-L+1`）后提前结束或读取失败。若网关此时已切流，会在 B 上做**恰好一次**补读：同一路径、`Range: bytes=L+k-R`、`If-Range` 取 A 的 ETag；B 必须返回相同强 ETag、同样总长 N、正好缺失的单区间及声明长度并完整交付。成功时客户端收到原 `206` 的状态、范围、长度、类型和 ETag，正文为 A 前缀接 B 余下字节，客户端无需重发。未切流时的普通流量失败绝不向 B 补读；补读若得到完整 200、不同 ETag、错位区间、错误总长或不完整字节，网关不会交付拼接好的完整响应：尚未发送原响应头时返回 502，已发送时关闭下游连接让客户端看到明确截断。完整 200、HEAD、多区间、尚无正文的失败以及切流后直接发往 B 的请求都不补读。
+
+所有探测、转发和补读都有有限的上游连接与读取超时；单个上游正文超过 2 MiB 视为失败。`tests/test_origin_gateway.py` 覆盖探测失败重试、同连接切流、`GET`/`HEAD`/multipart/If-Range 转发、稀疏读取经网关回源、A 截断后在 B 补读及 `drained` 时机，以及补读不兼容时拒绝拼接。
