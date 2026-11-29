@@ -206,3 +206,85 @@ origin.server_close()
 ```
 
 `tests/test_range_cache.py` 用真实回环连接与确定性事件覆盖：填充后仅本地读的命中/缺字节/过期边界与零回源、截断填充后的 502 与按缺口重读、容量逐出与 `cache_info()`、并发共享填充与版本切换中新旧请求各自的 ETag 和字节、共享填充失败传播以及部分重叠去重。
+
+## 断点续传的构建产物下载器
+
+构建代理把源站产物下载到本地后，下一次构建直接打开固定产物路径。`artifact_downloader.download_artifact(origin, path, manifest, dst, work_dir, *, max_gets, budget, on_checkpoint=None)` 在下载、校验和恢复期间始终让旧的 `dst` 可读，把已验证的块逐块落盘以便跨进程续传，并在整份文件通过清单校验后才用一次原子替换安装。
+
+```python
+import hashlib
+import os
+import tempfile
+import threading
+
+from artifact_downloader import DownloadError, download_artifact
+from range_origin import RangeOrigin
+
+body = b"AAAABBBBCCCCDDDDEE"
+block_size = 4
+
+# 清单由构建发布方经可信渠道提供：强 ETag、总长、块长和每块 SHA-256。
+manifest = {
+    "etag": '"release-7f3a"', "size": len(body), "block_size": block_size,
+    "blocks": [hashlib.sha256(body[o:o + block_size]).hexdigest()
+               for o in range(0, len(body), block_size)],
+}
+
+server = RangeOrigin(("127.0.0.1", 0), {"/artifact": ("application/octet-stream", body)},
+                     range_window=10)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+root = tempfile.mkdtemp()
+dst = os.path.join(root, "artifact.bin")        # 旧构建产物，开始时可以不存在
+work = os.path.join(root, "work")
+os.makedirs(work)
+host, port = server.server_address
+
+try:
+    for attempt in range(10):                    # 生产环境应带退避与日志
+        try:
+            status, verified = download_artifact(
+                f"http://{host}:{port}", "/artifact", manifest, dst, work,
+                max_gets=2, budget=10,           # 本次运行的回源额度
+                on_checkpoint=lambda kind, i: print(kind, i))
+        except DownloadError as exc:
+            if exc.reason in ("upstream", "block-digest", "origin-version"):
+                print("可重试的失败：", exc.reason)
+                continue                         # 同一入口与 work_dir 继续
+            raise                                # local-io / work-identity 需人工处理
+        print("status:", status, "verified:", verified)
+        if status == "installed":
+            assert open(dst, "rb").read() == body   # 此后可安全使用新文件
+            break
+        # "partial"：本次只收下了部分块，再调用一次继续；
+        # "deferred"：本次额度收不下任何新块，下次放宽 budget/max_gets。
+finally:
+    server.shutdown(); server.server_close()
+```
+
+- `origin` 是 `http://host[:port]`，`path` 是绝对 HTTP 路径；`dst` 接受字符串或 `Path`，可不存在或已有旧文件。`work_dir` 必须是一个已存在的私有目录（与 `dst` 同一文件系统、且在 `dst` 之外），其身份绑定 `path`、完整清单和 `dst` 的绝对路径。同一个 `work_dir` 的调用应串行；来自不同进程也可以交替进行。
+- `size` 为 1 到 1 MiB，`block_size` 为 1 到 64 KiB，块数最多 16，`max_gets` 为 1 到 16，`budget` 为 1 到 1 MiB；其余参数非法抛 `ValueError`。
+- 返回 `(status, verified_blocks)`。`verified_blocks` 是调用结束时已按块摘要验实、可供安装或后续调用使用的块号升序列表。`installed` 表示 `dst` 已是清单描述的完整文件；`partial` 表示本次收下了新块但仍有缺块；`deferred` 表示按本次额度收不下任何新块（`verified_blocks` 只含原有进度）。
+- 每次续传先以清单复验工作目录中的实际块字节。标记存在但短少或摘要失配的块视为缺块，其他正确的块仍可用。全部块已齐时直接安装，全程不发 HEAD/GET；`dst` 已通过清单校验时直接返回 `installed`。
+
+### 何时使用新文件
+
+只有完整文件通过清单全部校验后，才以一次 `os.replace` 原子替换 `dst`。因此任意时刻 `dst` 只会是旧文件或完整的新文件；安装前退出或本地 I/O 失败时旧 `dst` 仍完整可读。`installed` 或新进程再次以同一入口调用得到 `installed` 时，即可安全打开 `dst`。安装成功会清理本任务的元数据和暂存块。
+
+### 失败与续传
+
+`DownloadError.reason` 是一组固定字符串：
+
+- `origin-version`：HEAD 404，或信息完整但强 ETag/长度与清单不符。此时不发 GET，已验证的工作状态保留；换用清单对应的版本或地址后重试。
+- `upstream`：HEAD/GET 无法完成或元数据不符、完整 200 回退、传输中断或短读。遇到第一处失败即停止本次取数，此前已验实并落盘的块仍可续传；直接重试即可。
+- `block-digest`：某块收齐后与清单摘要不符。该块作废并停止本次取数，其他已验实的块保留；重试会重新索取这一块。
+- `local-io`：工作目录读写或安装失败。旧 `dst` 仍完整。
+- `work-identity`：`work_dir` 属于另一个任务（不同 `path`、清单或目标）。原状态保留，改用正确的工作目录。
+
+同一次取数不会额外重试或超额请求；回源有有限超时，连接在每次交换结束时释放。把 `on_checkpoint` 设为可抛异常/直接退出的回调可用于在 `"block-ready"`（某块已可跨进程续传）或 `"before-install"`（全部块齐备、替换前）处中断进程；重启后以相同入口和 `work_dir` 再调用即可。`before-install` 时刻旧 `dst` 仍可读，且工作目录中普通文件的逻辑大小之和不超过 `size + block_size + 16 KiB`。
+
+### 额度规划
+
+需要补块时先发一次完整 HEAD（identity 编码，不计入额度）核对强 ETag、长度和 `X-Range-Window`（缺省 1 MiB）。随后在多组完整缺块中选出“新增可验证字节最多”的一组，并决定用哪些互不重叠、宽度不超过读窗、两端落在所选缺块内的闭区间覆盖它们；区间可以穿过已验证块，但不得包含未选的缺块，穿过部分同样按实际宽度计入 `budget`。平手依次取总宽度更小、GET 数更少、所选块号字典序更小。GET 按起点升序逐个发出，以清单 ETag 作 `If-Range`，只有精确匹配的 206、相同强 ETag、正确的 `Content-Range`（含总长）、声明长度和完整正文才被接受。
+
+最小可运行示例见 `tests/test_artifact_downloader.py`（用真实回环 HTTP 与可控进程退出覆盖损坏重开、`deferred`、块摘要失败后续传、`origin-version` 以及两次进程中断后的离线安装）：
+
