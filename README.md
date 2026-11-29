@@ -145,3 +145,64 @@ finally:
 透明续接只针对一种中断：分配给 A 的 GET 已收到合法的单区间 `206`，带强 ETag、`Content-Range: bytes L-R/N`，声明长度 `R-L+1`，A 实际只交付前 `k` 个字节（`0 < k < R-L+1`）后提前结束或读取失败。若网关此时已切流，会在 B 上做**恰好一次**补读：同一路径、`Range: bytes=L+k-R`、`If-Range` 取 A 的 ETag；B 必须返回相同强 ETag、同样总长 N、正好缺失的单区间及声明长度并完整交付。成功时客户端收到原 `206` 的状态、范围、长度、类型和 ETag，正文为 A 前缀接 B 余下字节，客户端无需重发。未切流时的普通流量失败绝不向 B 补读；补读若得到完整 200、不同 ETag、错位区间、错误总长或不完整字节，网关不会交付拼接好的完整响应：尚未发送原响应头时返回 502，已发送时关闭下游连接让客户端看到明确截断。完整 200、HEAD、多区间、尚无正文的失败以及切流后直接发往 B 的请求都不补读。
 
 所有探测、转发和补读都有有限的上游连接与读取超时；单个上游正文超过 2 MiB 视为失败。`tests/test_origin_gateway.py` 覆盖探测失败重试、同连接切流、`GET`/`HEAD`/multipart/If-Range 转发、稀疏读取经网关回源、A 截断后在 B 补读及 `drained` 时机，以及补读不兼容时拒绝拼接。
+
+## 共享区间缓存
+
+`range_cache.RangeCache(address, upstream, cache_bytes, max_age, *, clock=time.monotonic)` 在单个源站（或镜像）前放一个进程内共享缓存，让多个构建代理复用同一段已验证字节，不再各自重复回源。`upstream` 是 `(host, port)`；`cache_bytes` 是 1 到 1 MiB 的共享容量；`max_age` 是 1 到 300 秒的本地记录保鲜期；`clock` 可注入单调秒时钟。非法配置抛 `ValueError`。启动与关闭方式与 `RangeOrigin` 相同；缓存只在当前进程内，重启后为空。
+
+- 每个普通 GET/HEAD 先以 identity 编码回源做一次完整 HEAD：合法 200 的强 ETag、总长、类型成为本次选择的版本，`X-Range-Window` 缺省按 1 MiB。HEAD 观察按发出顺序生效且不等待在途填充；版本变化立即撤下旧共享字节，确认 404 撤下记录并返回 404，HEAD 校验失败则本次请求失败且不续期。
+- 普通 GET 先取所选版本的已验证覆盖，缺失部分才回源：每个填充 GET 是一个带 `If-Range` 的闭区间，宽度不超过本次读窗与 `cache_bytes` 的较小者；同一请求的填充按起点升序逐个进行。同路径同版本上同一偏移不会被两个在途填充重复索取，重叠请求共享填充结果（失败同样传播且不重试），待完成的填充不阻塞只需要其他字节的请求。填充只在 206、ETag、总长、类型、区间、声明长度与收齐正文全部吻合时才入库；完整 200、错位、元数据不符、短读或传输故障都使该填充失败且前缀不可复用。旧版本在途填充可交付给已选该版本的请求，但不再进入共享覆盖。
+- 容量按当前可供新请求复用的已验证位置计费（同一位置只计一次）；每次有效的当前版本填充都会让新字节可复用，总量超限才按实现选择的顺序逐出。大于容量的对象或区间仍正常读取——请求已承诺使用的片段被逐出后仍可用。无法交付完整响应时，在发送成功响应头前返回空 502 和 `X-Cache-Error: upstream-failure`。
+- 带 `Cache-Control: only-if-cached` 的请求全程不访问源站：只用最近一次成功 HEAD 确认且距确认不足 `max_age` 的记录，先解析 `Range`/`If-Range` 再检查实际要交付的字节是否都在共享覆盖内。缺记录或缺字节返回空 504 `cache-miss`，记录过期返回空 504 `cache-stale`；本地请求不续期、不等待在途填充。仅有元数据即可回答本地 HEAD。
+- 缓存入口支持完整 GET、HEAD 和单个 bytes 区间（闭合、开放末尾、后缀），400/404/416 优先顺序与源站一致；完整 200（含 HEAD）带 `X-Range-Window: 1048576`，现有 `read_sparse` 可直接经此入口工作。`cache_info()` 返回同一时刻的 `resident_bytes`（可复用正文字节数）与 `waiting_gets`（正在等待共享填充的在线 GET 数）。
+
+```python
+import threading
+from http.client import HTTPConnection
+
+from range_cache import RangeCache
+from range_origin import RangeOrigin
+
+origin = RangeOrigin(("127.0.0.1", 8080),
+                     {"/asset": ("application/octet-stream", b"0123456789")},
+                     range_window=4)
+now = [1000.0]  # 可注入时钟；生产用默认 time.monotonic
+cache = RangeCache(("127.0.0.1", 8081), ("127.0.0.1", 8080),
+                   cache_bytes=64, max_age=5, clock=lambda: now[0])
+for server in (origin, cache):
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+def get(path, **headers):
+    conn = HTTPConnection("127.0.0.1", 8081, timeout=5)
+    conn.request("GET", path, headers=headers)
+    resp = conn.getresponse()
+    result = (resp.status, resp.getheader("X-Cache-Error"), resp.read())
+    conn.close()
+    return result
+
+# 普通读取：先回源 HEAD 校验，再按缺失区间填充，206 与源站同版本字节。
+assert get("/asset", Range="bytes=2-5") == (206, None, b"2345")
+
+# 仅本地读取：命中共享覆盖，全程不访问源站。
+assert get("/asset", Range="bytes=2-5",
+           **{"Cache-Control": "only-if-cached"}) == (206, None, b"2345")
+
+# 仅本地读取缺字节：空 504 + X-Cache-Error: cache-miss。
+assert get("/asset", Range="bytes=6-9",
+           **{"Cache-Control": "only-if-cached"}) == (504, "cache-miss", b"")
+
+# 记录超过 max_age：空 504 + X-Cache-Error: cache-stale。
+now[0] += 10
+assert get("/asset", Range="bytes=2-5",
+           **{"Cache-Control": "only-if-cached"}) == (504, "cache-stale", b"")
+
+# 源站不可用时的普通读取：空 502 + X-Cache-Error: upstream-failure。
+origin.shutdown()
+assert get("/asset", Range="bytes=6-9") == (502, "upstream-failure", b"")
+
+cache.shutdown()
+cache.server_close()
+origin.server_close()
+```
+
+`tests/test_range_cache.py` 用真实回环连接与确定性事件覆盖：填充后仅本地读的命中/缺字节/过期边界与零回源、截断填充后的 502 与按缺口重读、容量逐出与 `cache_info()`、并发共享填充与版本切换中新旧请求各自的 ETag 和字节、共享填充失败传播以及部分重叠去重。
